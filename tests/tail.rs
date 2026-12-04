@@ -592,6 +592,7 @@ fn tail_metrics_and_finite_cumulative_limits_apply_across_the_lifetime() {
     let path = TempPath::new("metrics");
     write_blocks(path.path(), &schema, &[1, 2, 3], options);
     let mut reader = Reader::open(path.path()).unwrap();
+    let original_boundary = reader.file_metadata().last_good_offset();
     let mut tail = reader.tail();
 
     append_blocks(path.path(), &schema, &[4], options);
@@ -602,10 +603,8 @@ fn tail_metrics_and_finite_cumulative_limits_apply_across_the_lifetime() {
     assert_eq!(metrics.rows_returned(), 2);
     assert_eq!(metrics.blocks_considered(), 2);
 
-    // A tail's byte count covers discovery as well as decoding. Refresh
-    // streams every newly committed frame once to check its commit trailer,
-    // and the decode then reads that frame again, so a tail over two blocks
-    // reads two blocks' worth of decoding plus both frames.
+    // One refresh discovers both new blocks; another establishes pending.
+    // Each refresh revalidates its previously committed prefix.
     let tailed = 2_u64;
     let discovered: u64 = reader.blocks()[3..]
         .iter()
@@ -621,7 +620,10 @@ fn tail_metrics_and_finite_cumulative_limits_apply_across_the_lifetime() {
     assert_eq!(scan_bytes % block_count, 0);
     assert_eq!(
         metrics.bytes_read(),
-        tailed * (scan_bytes / block_count) + discovered,
+        tailed * (scan_bytes / block_count)
+            + discovered
+            + original_boundary
+            + reader.file_metadata().last_good_offset(),
         "a tail's bytes are its decodes plus the frames its refreshes read"
     );
 

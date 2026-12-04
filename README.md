@@ -109,8 +109,10 @@ A `Reader` is a snapshot: it holds the schema and committed blocks discovered
 when it opened, and a later append is not visible through it. `Reader::refresh`
 extends the snapshot in place with exactly the frames committed since the
 reader opened. It resumes from the reader's own last committed byte offset,
-expected next frame sequence, and expected next implicit row ID, so it never
-rescans the committed prefix, and it validates every newly complete frame
+expected next frame sequence, and expected next implicit row ID. Before
+extending it, refresh revalidates every committed frame against its captured
+fingerprint, so every poll costs a pass over the committed prefix, including
+no-growth polls. It validates every newly complete frame
 exactly as initial opening validates a whole file: prefix and prefix CRC,
 bounded lengths, header, payload, trailer, and body CRC, frame type and
 sequence, schema ID, block metadata, implicit row-ID continuity, and the
@@ -135,21 +137,15 @@ only that uncommitted tail is accepted and clears the tail; corrupting a
 complete frame is refused, and shrinking below the committed boundary is
 `ErrorKind::FileTruncated`.
 
-A refresh will not extend a snapshot from a file that is not the one it came
-from, and it checks that two ways because neither alone is enough. It compares
-the path's current file-system identity — not the v0.2 file ID, which the
-deterministic writer stores as a non-unique zero — against the identity
-captured at open, which catches a replacement that unlinked and recreated the
-path. And because an in-place truncate-and-rewrite keeps that identity while
-replacing every byte, it re-reads the commit trailer of the last frame the
-snapshot committed, whose length, sequence, body CRC, own CRC, and commit
-magic together identify that exact frame, and refuses unless it still matches.
-On growth it also compares the prologue and schema it re-reads against the
-ones the snapshot holds. Any mismatch is `ErrorKind::FileReplaced`, never a
-silent adoption. One boundary is worth stating plainly: a snapshot holding no
-data blocks has only its prologue and schema frame to be recognised by, so a
-replacement whose prologue and schema are byte-identical is accepted — but
-such a file agrees with everything the snapshot has exposed.
+The reader checks file-system identity on the handle used for discovery and
+reads, rejecting an atomically replaced path with `ErrorKind::FileReplaced`.
+Refresh revalidates every old data frame and compares its in-memory fingerprint,
+as well as the prologue and schema, including when the file has not grown.
+A changed valid frame returns `FileReplaced`; malformed frames retain their
+normal corruption errors. This detects in-place rewrites even when the final
+old block is unchanged. These fingerprints detect changes; they do not
+provide cryptographic authentication. Concurrent appends remain supported;
+concurrent rewriting of committed bytes is not atomic with these checks.
 
 Refresh never truncates, repairs, or acquires the writer lock, so a reader and
 a writer coexist on the same path.

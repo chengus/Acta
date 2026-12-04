@@ -763,6 +763,15 @@ fn fixed_policy_rejects_values_the_transform_cannot_describe() {
             .to_string()
             .contains("fixed transform DeltaOfDelta on value")
     );
+    assert_eq!(
+        writer.flush().unwrap_err().kind(),
+        acta::ErrorKind::Poisoned
+    );
+    assert_eq!(writer.sync().unwrap_err().kind(), acta::ErrorKind::Poisoned);
+    assert_eq!(
+        writer.finish().unwrap_err().kind(),
+        acta::ErrorKind::Poisoned
+    );
 }
 
 /// `Fixed(Raw)` is the default policy under another name, so it must write the

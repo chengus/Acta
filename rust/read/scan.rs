@@ -372,12 +372,10 @@ impl Iterator for Scan<'_> {
 
             let file = match &mut self.file {
                 Some(file) => file,
-                None => match File::open(self.reader.path()) {
+                None => match self.reader.open_snapshot_file() {
                     Ok(file) => self.file.insert(file),
                     Err(error) => {
-                        return Some(Err(
-                            Error::io(error, None).with_context(crate::ErrorContext::File)
-                        ));
+                        return Some(Err(error));
                     }
                 },
             };

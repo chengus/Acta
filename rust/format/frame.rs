@@ -1,4 +1,5 @@
 use std::fs::File;
+use std::hash::{DefaultHasher, Hasher};
 use std::io::Read;
 
 use crate::crc32c::{Crc32c, checksum};
@@ -41,6 +42,9 @@ pub(crate) struct FrameMetadata {
     pub(crate) payload_offset: u64,
     pub(crate) payload_length: u64,
     pub(crate) total_length: u64,
+    /// In-memory change detector, independent of CRC codeword residues.
+    /// Never persisted and not intended for cryptographic authentication.
+    pub(crate) fingerprint: u64,
 }
 
 /// Read and fully validate the frame at `offset`.
@@ -72,7 +76,7 @@ pub(crate) fn read_frame(
     }
 
     let regions = FrameRegions::locate(offset, &prefix)?;
-    verify_body(file, &prefix_bytes, &prefix, &regions)?;
+    let fingerprint = verify_body(file, &prefix_bytes, &prefix, &regions)?;
 
     Ok(FrameRead::Complete(FrameMetadata {
         frame_type: prefix.frame_type,
@@ -83,19 +87,16 @@ pub(crate) fn read_frame(
         payload_offset: regions.payload_offset,
         payload_length: regions.payload_length,
         total_length: prefix.total_length,
+        fingerprint,
     }))
 }
 
 /// Read, exactly as stored, the commit trailer of the frame that ends at
 /// `end_offset`.
 ///
-/// The trailer is the whole committed identity of a frame in thirty-two
-/// bytes: its total length, its sequence number, its body CRC, the trailer's
-/// own CRC, and the commit magic. Two frames from different files agree on all
-/// of it only if they hold the same bytes, so comparing a retained trailer
-/// against the one at the same boundary today tells a snapshot whether the
-/// bytes it already committed are still the bytes under it — without
-/// re-reading a single frame body.
+/// Comparing a retained trailer provides a cheap preliminary change check.
+/// It does not establish the contents of earlier frames, nor authenticate the
+/// current frame body; callers requiring that guarantee must read the body.
 ///
 /// This deliberately does not validate what it read. The caller is comparing
 /// it against a trailer that was validated when it was captured, so a trailer
@@ -420,7 +421,7 @@ fn verify_body(
     prefix_bytes: &[u8; PREFIX_SIZE],
     prefix: &FramePrefix,
     regions: &FrameRegions,
-) -> Result<()> {
+) -> Result<u64> {
     let frame = || ErrorContext::Frame {
         sequence: prefix.sequence,
     };
@@ -449,7 +450,7 @@ fn verify_body(
                 .with_context(frame()),
         );
     }
-    Ok(())
+    Ok(checksums.fingerprint)
 }
 
 fn parse_trailer(bytes: &[u8; TRAILER_SIZE], prefix: &FramePrefix, offset: u64) -> Result<u32> {
@@ -519,6 +520,7 @@ fn trailer_checksum(bytes: &[u8; TRAILER_SIZE], offset: u64) -> Result<u32> {
 }
 
 struct FrameChecksums {
+    fingerprint: u64,
     header: u32,
     body: u32,
 }
@@ -533,6 +535,8 @@ fn checksum_frame(
     prefix_bytes: &[u8; PREFIX_SIZE],
     regions: &FrameRegions,
 ) -> Result<FrameChecksums> {
+    let mut fingerprint = DefaultHasher::new();
+    fingerprint.write(prefix_bytes);
     let mut header = Crc32c::new();
     let mut body = Crc32c::new();
     body.update(prefix_bytes);
@@ -543,6 +547,7 @@ fn checksum_frame(
         regions.header_offset,
         regions.header_length,
         |chunk| {
+            fingerprint.write(chunk);
             header.update(chunk);
             body.update(chunk);
         },
@@ -551,10 +556,14 @@ fn checksum_frame(
         file,
         regions.payload_offset,
         regions.payload_length,
-        |chunk| body.update(chunk),
+        |chunk| {
+            fingerprint.write(chunk);
+            body.update(chunk);
+        },
     )?;
 
     Ok(FrameChecksums {
+        fingerprint: fingerprint.finish(),
         header: header.finish(),
         body: body.finish(),
     })

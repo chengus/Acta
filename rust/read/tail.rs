@@ -2,7 +2,7 @@
 
 use std::fs::File;
 
-use crate::error::{Error, ErrorContext, Result};
+use crate::error::{Error, Result};
 
 use super::budget::{ScanBudget, ScanMetrics};
 use super::reader::Reader;
@@ -147,7 +147,7 @@ impl<'reader> Tail<'reader> {
     /// across this tail's lifetime.
     ///
     /// [`ScanMetrics::bytes_read`] covers both halves of a tail's work: the
-    /// frames each refresh streamed to verify their commit trailers, and the
+    /// committed prefix and new frames each refresh validated, and the
     /// bytes the decodes then read. A tail therefore reports more bytes than a
     /// [`Scan`](crate::Scan) over the same blocks, because a scan never has to
     /// discover them. The row and decoded-byte allowances from
@@ -181,10 +181,10 @@ impl<'reader> Tail<'reader> {
 
         let file = match &mut self.file {
             Some(file) => file,
-            None => match File::open(self.reader.path()) {
+            None => match self.reader.open_snapshot_file() {
                 Ok(file) => self.file.insert(file),
                 Err(error) => {
-                    return Err(Error::io(error, None).with_context(ErrorContext::File));
+                    return Err(error);
                 }
             },
         };

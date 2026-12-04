@@ -4,6 +4,22 @@ Entries under a format heading describe the binary format itself. Entries
 under a crate heading describe this implementation's behavior, which can
 tighten without the format changing.
 
+## RC2 fixes — unreleased
+
+- Reader identity is now captured and checked on the handle actually used for
+  discovery or decoding. Snapshot reads refuse an atomically replaced path.
+- Every decoded frame is compared with its discovery-time fingerprint. Refresh
+  revalidates the complete committed prefix and checks the file header even on
+  no-growth polls. This fixes acceptance of in-place rewrites that preserved the
+  last old frame. **Performance:** every refresh now costs a committed-prefix
+  pass; tail metrics include that pass. This supersedes the incremental-only
+  refresh and last-trailer identity claims in the original alpha notes below.
+  Fingerprints are change detectors, not cryptographic authentication.
+- Encoding failures during publication poison the writer, preserving previously
+  committed blocks and refusing subsequent append, flush, sync, or finish work.
+- Frame-of-reference decoding requires the base to occur among the values,
+  enforcing section 9.3's minimum-base requirement during full validation.
+
 ## Rust crate 0.1.0-alpha.1 — 2026-08-14
 
 First public alpha of the Rust implementation. The package is published as

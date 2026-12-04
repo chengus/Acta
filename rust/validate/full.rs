@@ -16,14 +16,11 @@ use super::report::ValidationReport;
 /// by that extent. A concurrent append therefore cannot enter this pass: bytes
 /// written after the extent was measured are outside every read.
 ///
-/// Replacement is a weaker guarantee than that, and deliberately so. The scan
-/// opens the path a second time, so a file that is atomically replaced between
-/// the open and the scan is read from the new inode under the old extent. That
-/// is caught rather than believed: the new bytes fail the frame magic, the
-/// frame CRCs, or the read itself, and the pass returns a structured error.
-/// What it does not do is report on a file that no longer exists at that path.
-/// A caller that needs replacement-proof validation should validate a file
-/// handle it holds open, which this crate does not yet expose.
+/// The scan checks the identity of the handle it opens against discovery and
+/// checks every frame against its discovered fingerprint. A replaced path or
+/// changed valid frame is refused instead of adopting new bytes under old
+/// metadata. These are point-in-time checks, not a lock against concurrent
+/// rewriting of committed bytes.
 ///
 /// # Frame count
 ///

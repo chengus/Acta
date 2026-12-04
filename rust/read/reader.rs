@@ -143,9 +143,8 @@ pub struct RefreshReport {
     previous_file_size: u64,
     observed_file_size: u64,
     incomplete_tail: bool,
-    /// Bytes of newly committed frames this refresh streamed to verify their
-    /// commit trailers. Internal: a [`Tail`] folds it into its own metrics so
-    /// the byte count it reports covers discovery as well as decoding.
+    /// Bytes of committed prefix validation and newly discovered frames.
+    /// A [`Tail`] folds this into its discovery and decoding metrics.
     frame_bytes_scanned: u64,
 }
 
@@ -180,8 +179,7 @@ impl RefreshReport {
         self.incomplete_tail
     }
 
-    /// Bytes of newly committed frames this refresh streamed to verify their
-    /// commit trailers.
+    /// Bytes of committed prefix validation and newly discovered frames.
     ///
     /// Internal: a [`Tail`] folds this into its own metrics so the byte count
     /// it reports covers discovery as well as decoding.
@@ -211,12 +209,11 @@ impl Reader {
     /// Open a file with explicit frame, metadata, and snapshot limits.
     pub fn open_with_limits<P: AsRef<Path>>(path: P, limits: Limits) -> Result<Self> {
         let path = path.as_ref().to_owned();
-        // The identity is captured before discovery so refresh can later tell
-        // the file this snapshot came from from whatever else now sits at the
-        // path, without holding a descriptor for the life of the reader.
-        let identity = FileIdentity::capture(&path)
+        let file = File::open(&path)
             .map_err(|error| Error::io(error, None).with_context(ErrorContext::File))?;
-        let mut scan = FileScan::open(&path, limits)?;
+        let identity = FileIdentity::capture(&file)
+            .map_err(|error| Error::io(error, None).with_context(ErrorContext::File))?;
+        let mut scan = FileScan::from_file(file, limits)?;
 
         let mut blocks: Vec<BlockMetadata> = Vec::new();
         let mut total_rows = 0_u64;
@@ -244,17 +241,20 @@ impl Reader {
                 Error::corruption("total row count overflow", offset)
                     .with_context(ErrorContext::File)
             })?;
-            blocks.push(BlockMetadata::new(
-                frame.sequence,
-                frame.frame_offset,
-                frame.total_length,
-                block.row_count,
-                block.base_row_id,
-                block
-                    .primary_bounds
-                    .map(|(minimum, maximum)| PrimaryBounds::new(minimum, maximum)),
-                block.ts_sorted,
-            ));
+            blocks.push(
+                BlockMetadata::new(
+                    frame.sequence,
+                    frame.frame_offset,
+                    frame.total_length,
+                    block.row_count,
+                    block.base_row_id,
+                    block
+                        .primary_bounds
+                        .map(|(minimum, maximum)| PrimaryBounds::new(minimum, maximum)),
+                    block.ts_sorted,
+                )
+                .with_fingerprint(frame.fingerprint),
+            );
             Ok(())
         })?;
 
@@ -325,25 +325,20 @@ impl Reader {
     ///
     /// # Refusing another file at the same path
     ///
-    /// A refresh will not extend this snapshot from a file that is not the one
-    /// it came from, and it checks that in two ways because neither alone is
-    /// enough. It compares the path's current file-system identity against the
-    /// identity captured at open, which catches a replacement that unlinked
-    /// and recreated the path. And, because an in-place truncate-and-rewrite
-    /// keeps that identity while replacing every byte, it re-reads the commit
-    /// trailer of the last frame this snapshot committed — its length,
-    /// sequence, body CRC, own CRC, and commit magic — and refuses unless it
-    /// still matches. On growth it also compares the prologue and schema it
-    /// re-reads against the ones this snapshot holds. Any mismatch is
-    /// [`ErrorKind::FileReplaced`](crate::ErrorKind::FileReplaced), never a
-    /// silent adoption, and none of it depends on the v0.2 file ID, which the
-    /// deterministic writer stores as a non-unique zero.
+    /// The file-system identity is compared on the handle used for discovery,
+    /// so an atomically replaced path returns
+    /// [`ErrorKind::FileReplaced`](crate::ErrorKind::FileReplaced).
+    /// To detect in-place rewrites, every previously committed data frame is
+    /// checksummed again and compared with its open-time fingerprint. The
+    /// prologue and schema are also checked, including on no-growth refreshes.
+    /// A changed valid frame returns `FileReplaced`; damaged framing keeps its
+    /// normal corruption error. Failed refreshes leave the snapshot unchanged.
     ///
-    /// One boundary is worth stating plainly. A snapshot holding no data
-    /// blocks has only its prologue and schema frame to be recognised by, so a
-    /// replacement whose prologue and schema are byte-identical is accepted —
-    /// but such a file agrees with everything the snapshot has exposed, so
-    /// nothing it already reported can be contradicted.
+    /// This requires a pass over the committed prefix on every refresh, even
+    /// when no data was appended. Fingerprints are in-memory change detectors,
+    /// not authentication against deliberately constructed hash collisions.
+    /// Concurrent append is supported; concurrent rewriting of committed bytes
+    /// is not an atomic operation with respect to these point-in-time checks.
     ///
     /// Refresh never truncates, repairs, or acquires the writer lock.
     ///
@@ -357,10 +352,7 @@ impl Reader {
     pub fn refresh(&mut self) -> Result<RefreshReport> {
         let previous_file_size = self.file_metadata.file_size;
         let boundary = self.file_metadata.last_good_offset;
-        self.identity.expect_unchanged(&self.path)?;
-
-        let mut file = File::open(&self.path)
-            .map_err(|error| Error::io(error, None).with_context(ErrorContext::File))?;
+        let mut file = self.open_snapshot_file()?;
         let observed_size = file
             .metadata()
             .map(|metadata| metadata.len())
@@ -376,11 +368,20 @@ impl Reader {
         }
         self.expect_own_committed_bytes(&mut file, observed_size)?;
 
+        // Check the complete committed prefix, including the header on no-growth polls.
+        // A matching final trailer says nothing about preceding frames.
+        for index in 0..self.blocks.len() {
+            self.frame_at(&mut file, index)?;
+        }
+        let mut scan = FileScan::from_file(file, self.limits)?;
+        self.expect_own_file_header(&scan)?;
+        let prefix_bytes_scanned = boundary;
+
         if observed_size == boundary {
             // No growth, or a Stage 8b repair has already removed the
             // uncommitted tail back to this boundary. Either way the file ends
-            // exactly at the last complete frame, whose trailer the check
-            // above has just confirmed is still this snapshot's own, so the
+            // exactly at the last complete frame, whose entire prefix the
+            // checks above confirmed is still this snapshot's own, so the
             // snapshot needs only its extent and tail state corrected; the
             // committed counts are already what a walk would report.
             self.file_metadata.file_size = observed_size;
@@ -391,7 +392,7 @@ impl Reader {
                 previous_file_size,
                 observed_file_size: observed_size,
                 incomplete_tail: false,
-                frame_bytes_scanned: 0,
+                frame_bytes_scanned: prefix_bytes_scanned,
             });
         }
 
@@ -402,8 +403,6 @@ impl Reader {
         let mut total_rows = self.file_metadata.total_rows;
         // The handle the checks above used is the handle discovery reads, so
         // there is no second open and no window between the two.
-        let mut scan = FileScan::from_file(file, self.limits)?;
-        self.expect_own_file_header(&scan)?;
         let walk = scan.walk_data_frames_from(self.resume_point(), |frame, block| {
             let offset = Some(frame.frame_offset);
             let staged_count = u64::try_from(staged.len()).map_err(|_| {
@@ -436,17 +435,20 @@ impl Reader {
                 Error::corruption("total row count overflow", offset)
                     .with_context(ErrorContext::File)
             })?;
-            staged.push(BlockMetadata::new(
-                frame.sequence,
-                frame.frame_offset,
-                frame.total_length,
-                block.row_count,
-                block.base_row_id,
-                block
-                    .primary_bounds
-                    .map(|(minimum, maximum)| PrimaryBounds::new(minimum, maximum)),
-                block.ts_sorted,
-            ));
+            staged.push(
+                BlockMetadata::new(
+                    frame.sequence,
+                    frame.frame_offset,
+                    frame.total_length,
+                    block.row_count,
+                    block.base_row_id,
+                    block
+                        .primary_bounds
+                        .map(|(minimum, maximum)| PrimaryBounds::new(minimum, maximum)),
+                    block.ts_sorted,
+                )
+                .with_fingerprint(frame.fingerprint),
+            );
             Ok(())
         })?;
 
@@ -499,30 +501,12 @@ impl Reader {
             previous_file_size,
             observed_file_size: file_size,
             incomplete_tail: walk.incomplete_tail,
-            frame_bytes_scanned: walk.frame_bytes_scanned,
+            frame_bytes_scanned: prefix_bytes_scanned + walk.frame_bytes_scanned,
         })
     }
 
-    /// Refuse to continue unless the last frame this snapshot committed is
-    /// still the frame at its committed boundary.
-    ///
-    /// File-system identity cannot see an in-place truncate-and-rewrite, which
-    /// keeps the inode and replaces every byte, so identity alone would let a
-    /// refresh resume a walk inside a stranger's file and append its frames to
-    /// this snapshot. Sequence numbers cannot separate the two either: every
-    /// Acta file numbers its data frames from one, and the deterministic
-    /// writer gives them all the same zero file ID.
-    ///
-    /// The commit trailer can. It carries the frame's total length, sequence
-    /// number, body CRC, its own CRC, and the commit magic, so two frames
-    /// agree on all thirty-two bytes only if they are the same committed
-    /// frame. Re-reading just those bytes costs one read rather than a pass
-    /// over the file, which matters because a tail does this on every poll.
-    ///
-    /// The caller has already established that the file reaches the committed
-    /// boundary, so a failure to read the trailer at all is a real I/O
-    /// failure rather than evidence about which file this is, and is reported
-    /// as one.
+    /// Quickly reject a changed final trailer before revalidating every frame.
+    /// This anchor alone cannot establish the identity of the earlier prefix.
     fn expect_own_committed_bytes(&self, file: &mut File, file_size: u64) -> Result<()> {
         let anchor =
             frame::read_commit_trailer(file, file_size, self.file_metadata.last_good_offset)?;
@@ -532,15 +516,8 @@ impl Reader {
         Ok(())
     }
 
-    /// Refuse to continue unless the prologue and schema a growing file
-    /// presents are the ones this snapshot was built from.
-    ///
-    /// The committed-bytes check above already rejects a replacement, so this
-    /// is defence in depth rather than the primary guard — but it is defence
-    /// worth having, because without it a refresh would validate newly
-    /// discovered frames against whatever schema the file now declares and
-    /// then record that schema's identity while [`Self::schema`] still
-    /// returned the old one, leaving a reader whose own two halves disagree.
+    /// Check the file header even when the file has not grown. Schema IDs alone
+    /// cannot distinguish two schemas with different column meanings.
     fn expect_own_file_header(&self, scan: &FileScan) -> Result<()> {
         let prologue = scan.prologue();
         let matches = prologue.format_version == self.file_metadata.format_version
@@ -556,8 +533,8 @@ impl Reader {
     /// Start a live tail over this reader.
     ///
     /// The tail begins after the blocks this snapshot already holds and polls
-    /// the path for newly committed frames without reopening or rescanning the
-    /// committed prefix. Existing blocks remain available through
+    /// the path for newly committed frames, revalidating the committed prefix
+    /// on each refresh. Existing blocks remain available through
     /// [`Self::scan`].
     ///
     /// A poll returns `None` when nothing is committed yet, which is never the
@@ -611,10 +588,6 @@ impl Reader {
         &self.schema
     }
 
-    pub(crate) fn path(&self) -> &Path {
-        &self.path
-    }
-
     pub(crate) fn limits(&self) -> Limits {
         self.limits
     }
@@ -664,11 +637,19 @@ impl Reader {
     /// [`ErrorKind::InvalidArgument`](crate::ErrorKind::InvalidArgument).
     ///
     /// Decoding uses the file extent captured by [`Self::open`], so a later
-    /// append cannot become part of this snapshot.
+    /// append cannot become part of this snapshot. A replaced file identity
+    /// or changed valid frame returns [`crate::ErrorKind::FileReplaced`].
     pub fn read_block(&self, index: usize) -> Result<crate::RecordBatch> {
-        let mut file = File::open(&self.path)
-            .map_err(|error| Error::io(error, None).with_context(ErrorContext::File))?;
+        let mut file = self.open_snapshot_file()?;
         self.decode_block_at(&mut file, index)
+    }
+
+    /// Open and check identity on the handle that will actually be read.
+    pub(crate) fn open_snapshot_file(&self) -> Result<File> {
+        let file = File::open(&self.path)
+            .map_err(|error| Error::io(error, None).with_context(ErrorContext::File))?;
+        self.identity.expect_unchanged(&file, &self.path)?;
+        Ok(file)
     }
 
     /// Decode one complete data block using an already-open file handle.
@@ -768,7 +749,12 @@ impl Reader {
             block.sequence(),
             self.limits,
         )? {
-            FrameRead::Complete(frame) => Ok(frame),
+            FrameRead::Complete(frame) => {
+                if frame.fingerprint != block.fingerprint {
+                    return Err(identity::replaced(&self.path));
+                }
+                Ok(frame)
+            }
             FrameRead::IncompleteTail => Err(Error::io(
                 std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,

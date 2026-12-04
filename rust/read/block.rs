@@ -33,6 +33,7 @@ pub struct BlockMetadata {
     base_row_id: Option<u64>,
     primary_bounds: Option<PrimaryBounds>,
     ts_sorted: bool,
+    pub(crate) fingerprint: u64,
 }
 
 impl BlockMetadata {
@@ -53,7 +54,13 @@ impl BlockMetadata {
             base_row_id,
             primary_bounds,
             ts_sorted,
+            fingerprint: 0,
         }
+    }
+
+    pub(crate) fn with_fingerprint(mut self, fingerprint: u64) -> Self {
+        self.fingerprint = fingerprint;
+        self
     }
 
     /// The contiguous data-frame sequence number, beginning at one.

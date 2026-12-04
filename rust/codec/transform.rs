@@ -123,9 +123,14 @@ fn frame_of_reference<T: TryFrom<i128>>(
     let offsets = BitUnpacker::new(&payload[width..], count, what)?;
 
     let mut values = allocate(count, what)?;
+    let mut has_base = false;
     for offset in offsets {
+        has_base |= offset == 0;
         // Both terms are bounded by u64, so the sum cannot leave i128.
         values.push(narrowed(base + i128::from(offset), what)?);
+    }
+    if !has_base {
+        return Err(invalid(what, "frame-of-reference base is not the minimum"));
     }
     Ok(values)
 }

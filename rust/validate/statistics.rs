@@ -724,6 +724,7 @@ mod tests {
             payload_offset: header_offset.saturating_add(header_length),
             payload_length: 0,
             total_length: 80 + header_length,
+            fingerprint: 0,
         }
     }
 

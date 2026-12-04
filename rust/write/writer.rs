@@ -681,7 +681,10 @@ impl Writer {
             self.options,
             base_row_id,
             self.state.next_sequence,
-        )?;
+        )
+        .inspect_err(|_| {
+            self.poisoned = true;
+        })?;
         let frame_length = u64::try_from(frame.len()).map_err(|_| {
             Error::resource_limit("data frame length does not fit this platform", None)
                 .with_context(ErrorContext::Frame {
@@ -742,10 +745,10 @@ impl Writer {
 
     fn ensure_healthy(&self) -> Result<()> {
         if self.poisoned {
-            return Err(
-                Error::poisoned("the writer cannot continue after a partial I/O failure")
-                    .with_context(ErrorContext::File),
-            );
+            return Err(Error::poisoned(
+                "the writer cannot continue after a publication or I/O failure",
+            )
+            .with_context(ErrorContext::File));
         }
         Ok(())
     }
