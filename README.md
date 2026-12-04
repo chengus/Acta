@@ -1,4 +1,4 @@
-> **Alpha release:** Acta Core 0.1.0-alpha.1 is the first public alpha of the Rust implementation.
+> **Alpha release:** Acta Core 0.1.0-alpha.2 is the current public alpha of the Rust implementation.
 
 # Acta
 
@@ -9,7 +9,7 @@ as `acta`:
 
 ```toml
 [dependencies]
-acta = { package = "acta-core", version = "0.1.0-alpha.1" }
+acta = { package = "acta-core", version = "0.1.0-alpha.2" }
 ```
 
 ## Design
@@ -137,15 +137,18 @@ only that uncommitted tail is accepted and clears the tail; corrupting a
 complete frame is refused, and shrinking below the committed boundary is
 `ErrorKind::FileTruncated`.
 
-The reader checks file-system identity on the handle used for discovery and
-reads, rejecting an atomically replaced path with `ErrorKind::FileReplaced`.
-Refresh revalidates every old data frame and compares its in-memory fingerprint,
-as well as the prologue and schema, including when the file has not grown.
-A changed valid frame returns `FileReplaced`; malformed frames retain their
-normal corruption errors. This detects in-place rewrites even when the final
-old block is unchanged. These fingerprints detect changes; they do not
-provide cryptographic authentication. Concurrent appends remain supported;
-concurrent rewriting of committed bytes is not atomic with these checks.
+The reader checks file-system identity, prologue, and schema on the handle used
+for discovery and snapshot reads (`read_block`, `scan`, and fully pruned scans),
+rejecting atomically replaced paths and in-place schema rewrites with
+`ErrorKind::FileReplaced`. Refresh validates the prologue, schema, and every
+old data frame against the single captured extent before comparing the final
+commit trailer, including when the file has not grown. A changed valid frame
+returns `FileReplaced`; malformed frames—including a damaged final commit
+trailer—retain their normal corruption errors. This detects in-place rewrites
+even when the final old block is unchanged. These fingerprints detect changes;
+they do not provide cryptographic authentication. Concurrent appends remain
+supported; concurrent rewriting of committed bytes is not atomic with these
+checks.
 
 Refresh never truncates, repairs, or acquires the writer lock, so a reader and
 a writer coexist on the same path.

@@ -1,6 +1,6 @@
 [package]
 name = "acta-core"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 edition = "2024"
 rust-version = "1.85"
 description = "Append-only columnar file format for time-series data"
@@ -21,6 +21,8 @@ include = [
     "/benchmarks/stage7/stage7_benchmark.rs",
     "/benchmarks/stage7b/stage7b_benchmark.rs",
     "/benchmarks/stage7c/stage7c_benchmark.rs",
+    "/benchmarks/v0.2/2_tsbs_iot_devops/tsbs_iot_benchmark.rs",
+    "/benchmarks/v0.2/3_clickbench_hits/clickbench_hits_benchmark.rs",
     "/case_study/**",
     "/spec/v0.2/format_v0.2.md",
     "/spec/v0.2/format_probe.py",

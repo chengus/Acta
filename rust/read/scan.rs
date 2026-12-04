@@ -250,6 +250,7 @@ pub struct Scan<'reader> {
     pub(crate) reader: &'reader Reader,
     pub(crate) next_index: usize,
     pub(crate) file: Option<File>,
+    pub(crate) snapshot_checked: bool,
     pub(crate) plan: ScanPlan,
     pub(crate) budget: ScanBudget,
 }
@@ -260,6 +261,7 @@ impl<'reader> Scan<'reader> {
             reader,
             next_index: 0,
             file: None,
+            snapshot_checked: false,
             plan: ScanPlan::new(reader.schema()),
             budget: ScanBudget::new(
                 reader.limits().max_rows_per_scan(),
@@ -372,12 +374,15 @@ impl Iterator for Scan<'_> {
 
             let file = match &mut self.file {
                 Some(file) => file,
-                None => match self.reader.open_snapshot_file() {
-                    Ok(file) => self.file.insert(file),
-                    Err(error) => {
-                        return Some(Err(error));
+                None => {
+                    self.snapshot_checked = true;
+                    match self.reader.open_snapshot_file() {
+                        Ok(file) => self.file.insert(file),
+                        Err(error) => {
+                            return Some(Err(error));
+                        }
                     }
-                },
+                }
             };
 
             if let Err(error) = self.budget.charge_rows(block.row_count()) {
@@ -422,11 +427,26 @@ impl Iterator for Scan<'_> {
                 }
             }
         }
+        // Even when every block was pruned (or the file has no blocks), verify
+        // the snapshot identity and header once so a replaced path cannot
+        // silently masquerade as an empty result.
+        if !self.snapshot_checked && self.file.is_none() {
+            self.snapshot_checked = true;
+            if let Err(error) = self.reader.open_snapshot_file() {
+                return Some(Err(error));
+            }
+        }
         None
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        (0, Some(self.remaining_candidates()))
+        let candidates = self.remaining_candidates();
+        let upper = if !self.snapshot_checked && self.file.is_none() {
+            candidates.max(1)
+        } else {
+            candidates
+        };
+        (0, Some(upper))
     }
 }
 

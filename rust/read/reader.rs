@@ -57,6 +57,10 @@ pub struct FileMetadata {
     /// This is how a refresh knows the committed bytes under it are still its
     /// own. See [`Reader::expect_own_committed_bytes`].
     commit_anchor: [u8; TRAILER_SIZE],
+    /// In-memory change detector for the schema frame, captured at open time.
+    schema_fingerprint: u64,
+    /// Byte immediately following the schema frame.
+    first_data_frame_offset: u64,
 }
 
 impl FileMetadata {
@@ -266,6 +270,8 @@ impl Reader {
         let file_size = scan.file_size();
         let schema = Arc::new(scan.schema().clone());
         let schema_id = schema.schema_id();
+        let schema_fingerprint = scan.schema_fingerprint();
+        let first_data_frame_offset = scan.first_data_frame_offset();
         // The schema frame is always complete by the time the walk runs, so a
         // committed boundary always follows at least one frame and there is
         // always an anchor to capture, even for a file with no data blocks.
@@ -285,6 +291,8 @@ impl Reader {
             next_sequence: walk.next_sequence,
             next_row_id: walk.next_row_id,
             commit_anchor,
+            schema_fingerprint,
+            first_data_frame_offset,
         };
 
         Ok(Self {
@@ -352,11 +360,7 @@ impl Reader {
     pub fn refresh(&mut self) -> Result<RefreshReport> {
         let previous_file_size = self.file_metadata.file_size;
         let boundary = self.file_metadata.last_good_offset;
-        let mut file = self.open_snapshot_file()?;
-        let observed_size = file
-            .metadata()
-            .map(|metadata| metadata.len())
-            .map_err(|error| Error::io(error, None).with_context(ErrorContext::File))?;
+        let (file, observed_size) = self.open_verified_handle()?;
         if observed_size < boundary {
             return Err(Error::file_truncated(
                 format!(
@@ -366,15 +370,17 @@ impl Reader {
             )
             .with_context(ErrorContext::File));
         }
-        self.expect_own_committed_bytes(&mut file, observed_size)?;
 
-        // Check the complete committed prefix, including the header on no-growth polls.
-        // A matching final trailer says nothing about preceding frames.
-        for index in 0..self.blocks.len() {
-            self.frame_at(&mut file, index)?;
-        }
-        let mut scan = FileScan::from_file(file, self.limits)?;
+        // Validate the prologue and schema frame against the single captured
+        // extent, then revalidate every committed data frame before comparing
+        // the final commit anchor so malformed frames report corruption rather
+        // than file replacement.
+        let mut scan = FileScan::from_file_with_size(file, observed_size, self.limits)?;
         self.expect_own_file_header(&scan)?;
+        for index in 0..self.blocks.len() {
+            self.frame_at_extent(scan.file_mut(), observed_size, index)?;
+        }
+        self.expect_own_committed_bytes(scan.file_mut(), observed_size)?;
         let prefix_bytes_scanned = boundary;
 
         if observed_size == boundary {
@@ -471,6 +477,8 @@ impl Reader {
         let file_size = scan.file_size();
         let prologue = scan.prologue();
         let schema_id = scan.schema().schema_id();
+        let schema_fingerprint = scan.schema_fingerprint();
+        let first_data_frame_offset = scan.first_data_frame_offset();
         let commit_anchor =
             frame::read_commit_trailer(&mut scan.into_file(), file_size, walk.last_good_offset)?;
         let file_metadata = FileMetadata {
@@ -487,6 +495,8 @@ impl Reader {
             next_sequence: walk.next_sequence,
             next_row_id: walk.next_row_id,
             commit_anchor,
+            schema_fingerprint,
+            first_data_frame_offset,
         };
 
         // Everything that can fail has failed by now, so the snapshot changes
@@ -505,8 +515,8 @@ impl Reader {
         })
     }
 
-    /// Quickly reject a changed final trailer before revalidating every frame.
-    /// This anchor alone cannot establish the identity of the earlier prefix.
+    /// Confirm the final commit trailer matches the snapshot's boundary after
+    /// the committed prefix frames have been validated.
     fn expect_own_committed_bytes(&self, file: &mut File, file_size: u64) -> Result<()> {
         let anchor =
             frame::read_commit_trailer(file, file_size, self.file_metadata.last_good_offset)?;
@@ -523,6 +533,8 @@ impl Reader {
         let matches = prologue.format_version == self.file_metadata.format_version
             && prologue.feature_flags == self.file_metadata.feature_flags
             && prologue.file_id == self.file_metadata.file_id
+            && scan.first_data_frame_offset() == self.file_metadata.first_data_frame_offset
+            && scan.schema_fingerprint() == self.file_metadata.schema_fingerprint
             && scan.schema() == &*self.schema;
         if !matches {
             return Err(identity::replaced(&self.path));
@@ -644,12 +656,36 @@ impl Reader {
         self.decode_block_at(&mut file, index)
     }
 
-    /// Open and check identity on the handle that will actually be read.
-    pub(crate) fn open_snapshot_file(&self) -> Result<File> {
+    /// Open the snapshot path, verify file-system identity on that handle, and
+    /// capture its current extent once.
+    fn open_verified_handle(&self) -> Result<(File, u64)> {
         let file = File::open(&self.path)
             .map_err(|error| Error::io(error, None).with_context(ErrorContext::File))?;
         self.identity.expect_unchanged(&file, &self.path)?;
-        Ok(file)
+        let observed_size = file
+            .metadata()
+            .map(|metadata| metadata.len())
+            .map_err(|error| Error::io(error, None).with_context(ErrorContext::File))?;
+        Ok((file, observed_size))
+    }
+
+    /// Open and check identity, prologue, and schema on the handle that will
+    /// actually be read.
+    pub(crate) fn open_snapshot_file(&self) -> Result<File> {
+        let (file, observed_size) = self.open_verified_handle()?;
+        if observed_size < self.file_metadata.first_data_frame_offset {
+            return Err(Error::file_truncated(
+                format!(
+                    "the file is {observed_size} bytes, below the schema frame boundary {}",
+                    self.file_metadata.first_data_frame_offset
+                ),
+                Some(observed_size),
+            )
+            .with_context(ErrorContext::File));
+        }
+        let scan = FileScan::from_file_with_size(file, observed_size, self.limits)?;
+        self.expect_own_file_header(&scan)?;
+        Ok(scan.into_file())
     }
 
     /// Decode one complete data block using an already-open file handle.
@@ -734,8 +770,26 @@ impl Reader {
         Ok(ids)
     }
 
-    /// Read and validate the frame holding the block at `index`.
+    /// Read and validate the frame holding the block at `index` against this
+    /// snapshot's captured file extent.
     fn frame_at(&self, file: &mut File, index: usize) -> Result<frame::FrameMetadata> {
+        self.frame_at_extent(file, self.file_metadata.file_size, index)
+    }
+
+    /// Read and validate the frame holding the block at `index` against
+    /// `file_size`.
+    ///
+    /// Because every committed block ends at or before both the snapshot extent
+    /// and a refresh's `observed_size`, `FrameRead::IncompleteTail` can occur
+    /// only when a valid rewritten prefix at `block.file_offset()` now declares
+    /// a longer frame than fits within `file_size`, which is an in-place
+    /// replacement rather than a short read.
+    fn frame_at_extent(
+        &self,
+        file: &mut File,
+        file_size: u64,
+        index: usize,
+    ) -> Result<frame::FrameMetadata> {
         let block = self.blocks.get(index).ok_or_else(|| {
             Error::invalid_argument(format!(
                 "block index {index} is past the {} blocks in this snapshot",
@@ -744,25 +798,20 @@ impl Reader {
         })?;
         match frame::read_frame(
             file,
-            self.file_metadata.file_size,
+            file_size,
             block.file_offset(),
             block.sequence(),
             self.limits,
         )? {
             FrameRead::Complete(frame) => {
-                if frame.fingerprint != block.fingerprint {
+                if frame.fingerprint != block.fingerprint
+                    || frame.total_length != block.total_length()
+                {
                     return Err(identity::replaced(&self.path));
                 }
                 Ok(frame)
             }
-            FrameRead::IncompleteTail => Err(Error::io(
-                std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "snapshot frame is no longer complete",
-                ),
-                Some(block.file_offset()),
-            )
-            .with_context(ErrorContext::File)),
+            FrameRead::IncompleteTail => Err(identity::replaced(&self.path)),
         }
     }
 

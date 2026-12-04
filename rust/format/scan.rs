@@ -28,6 +28,7 @@ pub(crate) struct FileScan {
     limits: Limits,
     prologue: Prologue,
     schema: Schema,
+    schema_fingerprint: u64,
     first_data_frame_offset: u64,
 }
 
@@ -99,11 +100,24 @@ impl FileScan {
     /// [`Self::into_file`]. Scanning the handle rather than reopening the path
     /// means discovery observes exactly the bytes the appends will extend, and
     /// leaves no window between validating a path and writing to it.
-    pub(crate) fn from_file(mut file: File, limits: Limits) -> Result<Self> {
+    pub(crate) fn from_file(file: File, limits: Limits) -> Result<Self> {
         let file_size = file
             .metadata()
             .map(|metadata| metadata.len())
             .map_err(|error| Error::io(error, None).with_context(ErrorContext::File))?;
+        Self::from_file_with_size(file, file_size, limits)
+    }
+
+    /// Build a scan over an already-open handle using a caller-captured extent.
+    ///
+    /// Sharing the caller's captured extent avoids a second `metadata` call
+    /// between checking the file size and validating the header or walking
+    /// frames.
+    pub(crate) fn from_file_with_size(
+        mut file: File,
+        file_size: u64,
+        limits: Limits,
+    ) -> Result<Self> {
         let prologue = prologue::read_from_file(&mut file, file_size)?;
 
         let schema_offset = PROLOGUE_SIZE as u64;
@@ -129,6 +143,7 @@ impl FileScan {
             limits,
             prologue,
             schema,
+            schema_fingerprint: frame.fingerprint,
             first_data_frame_offset,
         })
     }
@@ -141,8 +156,20 @@ impl FileScan {
         &self.schema
     }
 
+    pub(crate) fn schema_fingerprint(&self) -> u64 {
+        self.schema_fingerprint
+    }
+
+    pub(crate) fn first_data_frame_offset(&self) -> u64 {
+        self.first_data_frame_offset
+    }
+
     pub(crate) fn file_size(&self) -> u64 {
         self.file_size
+    }
+
+    pub(crate) fn file_mut(&mut self) -> &mut File {
+        &mut self.file
     }
 
     /// Return the handle this scan was built from.

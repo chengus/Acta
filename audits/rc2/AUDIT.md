@@ -2,7 +2,7 @@
 
 Audited commit: `5881f8a`, on 2026-09-05. Scope: the current Rust v0.2 implementation, its public reader/writer APIs, framing and decoding, recovery, tests, and release configuration. Legacy Python was not audited. No library source was changed during the original audit.
 
-**Follow-up:** findings 1–4 have now been fixed and covered by `tests/rc2_regressions.rs`. The findings below preserve the original audit evidence. Refresh now revalidates the committed prefix; see the unreleased changelog for the performance change.
+**Follow-up:** findings 1–4, the two P3 release/packaging items below, and the RC2 follow-up edge cases (trailer corruption vs. replacement ordering, single-extent `refresh`, in-place schema checks on snapshot reads, fully pruned scan checks, and Windows-safe regression tests) have now been fixed in `0.1.0-alpha.2` and covered by `tests/rc2_regressions.rs`. The findings below preserve the original audit evidence. Refresh now revalidates the committed prefix; see `CHANGELOG.md` for the performance change, and `audits/rc3/AUDIT.md` for items deferred to RC3.
 
 Recommendation: address findings 1–3 before RC2. Finding 4 is a strict-validation compatibility issue worth fixing before freezing the format's acceptance rules. The checked-in tests pass, but four additional reproductions confirm behaviors those tests do not cover.
 
@@ -87,16 +87,10 @@ Run locally on macOS with the available stable toolchain, using cached dependenc
 
 The package was inspected but its verification build was not run. Windows/Linux runtime behavior, network filesystems, crash/power-loss behavior, prolonged fuzzing, and dependency vulnerability analysis were not independently tested in this audit.
 
-## Reproductions
+## Regression tests
 
-`repro.rs` now runs the permanent regression tests for the corrected behavior. Run from the repository root:
+All RC2 findings and follow-up edge cases are covered in the normal test suite:
 
 ```sh
-cargo build --lib --offline
-CARGO_MANIFEST_DIR="$PWD" rustc --edition=2024 --test audits/rc2/repro.rs \
-  --extern acta=target/debug/libacta.rlib -L dependency=target/debug/deps \
-  -o /tmp/acta_rc2_audit
-/tmp/acta_rc2_audit --nocapture
+cargo test --test rc2_regressions
 ```
-
-The same coverage runs in the normal suite with `cargo test --test rc2_regressions`.

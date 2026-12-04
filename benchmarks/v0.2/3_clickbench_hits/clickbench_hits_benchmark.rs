@@ -496,7 +496,7 @@ fn acta_schema(schema: &ArrowSchema) -> Schema {
             )
         })
         .collect();
-    Schema::new(20260818_03, columns, None)
+    Schema::new(2_026_081_803, columns, None)
 }
 
 fn logical_type(data_type: &DataType) -> LogicalType {

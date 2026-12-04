@@ -151,9 +151,7 @@ fn write_target(input: &Path, output: &Path, format: Format) -> Result<Metrics, 
         return Err(format!("input has {rows} rows, expected {EXPECTED_ROWS}").into());
     }
     let started = Instant::now();
-    let finish_seconds;
-    let blocks_or_row_groups;
-    match format {
+    let (finish_seconds, blocks_or_row_groups) = match format {
         Format::Acta => {
             let acta_schema = Arc::new(acta_schema());
             let options = WriterOptions::default()
@@ -167,8 +165,10 @@ fn write_target(input: &Path, output: &Path, format: Format) -> Result<Metrics, 
             }
             let finish_started = Instant::now();
             let summary = writer.finish()?;
-            finish_seconds = Some(finish_started.elapsed().as_secs_f64());
-            blocks_or_row_groups = Some(summary.blocks_written());
+            (
+                Some(finish_started.elapsed().as_secs_f64()),
+                Some(summary.blocks_written()),
+            )
         }
         Format::Parquet => {
             let props = WriterProperties::builder()
@@ -183,8 +183,10 @@ fn write_target(input: &Path, output: &Path, format: Format) -> Result<Metrics, 
             }
             let finish_started = Instant::now();
             let metadata = writer.close()?;
-            finish_seconds = Some(finish_started.elapsed().as_secs_f64());
-            blocks_or_row_groups = Some(metadata.row_groups.len() as u64);
+            (
+                Some(finish_started.elapsed().as_secs_f64()),
+                Some(metadata.row_groups.len() as u64),
+            )
         }
         Format::Csv => {
             let file = File::create(output)?;
@@ -196,10 +198,9 @@ fn write_target(input: &Path, output: &Path, format: Format) -> Result<Metrics, 
             let finish_started = Instant::now();
             writer.flush()?;
             writer.get_ref().sync_all()?;
-            finish_seconds = Some(finish_started.elapsed().as_secs_f64());
-            blocks_or_row_groups = None;
+            (Some(finish_started.elapsed().as_secs_f64()), None)
         }
-    }
+    };
     let elapsed = started.elapsed().as_secs_f64();
     let output_bytes = fs::metadata(output)?.len();
     Ok(Metrics {
@@ -299,9 +300,9 @@ fn read_target(path: &Path, format: Format) -> Result<Metrics, Box<dyn StdError>
     })
 }
 
-fn load_batches(
-    input: &Path,
-) -> Result<(Arc<ArrowSchema>, Vec<ArrowRecordBatch>, u64, u64), Box<dyn StdError>> {
+type LoadedBatches = (Arc<ArrowSchema>, Vec<ArrowRecordBatch>, u64, u64);
+
+fn load_batches(input: &Path) -> Result<LoadedBatches, Box<dyn StdError>> {
     let file = File::open(input)?;
     let builder = ParquetRecordBatchReaderBuilder::try_new(file)?;
     let schema = Arc::clone(builder.schema());

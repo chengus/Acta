@@ -4,21 +4,34 @@ Entries under a format heading describe the binary format itself. Entries
 under a crate heading describe this implementation's behavior, which can
 tighten without the format changing.
 
-## RC2 fixes — unreleased
+## Rust crate 0.1.0-alpha.2 — 2026-12-04
 
-- Reader identity is now captured and checked on the handle actually used for
-  discovery or decoding. Snapshot reads refuse an atomically replaced path.
-- Every decoded frame is compared with its discovery-time fingerprint. Refresh
-  revalidates the complete committed prefix and checks the file header even on
-  no-growth polls. This fixes acceptance of in-place rewrites that preserved the
-  last old frame. **Performance:** every refresh now costs a committed-prefix
-  pass; tail metrics include that pass. This supersedes the incremental-only
-  refresh and last-trailer identity claims in the original alpha notes below.
-  Fingerprints are change detectors, not cryptographic authentication.
+RC2 correctness and hardening release for `acta-core`. The v0.2 binary layout
+is unchanged (`v0.2 RC1`).
+
+- Reader identity, prologue, and schema frame are now captured and verified on
+  the handle actually used for discovery or decoding. Snapshot reads
+  (`read_block`, `scan`, and fully pruned scans) refuse atomically replaced
+  paths and in-place schema rewrites with `ErrorKind::FileReplaced`.
+- Every decoded frame is compared with its discovery-time fingerprint and
+  length. `Reader::refresh` captures the file extent once, validates the
+  prologue, schema frame, and complete committed prefix against that extent
+  before comparing the final commit trailer, and checks the file header even on
+  no-growth polls. Malformed frames (including a damaged final commit trailer)
+  keep `ErrorKind::Corruption`, while valid in-place rewrites report
+  `ErrorKind::FileReplaced` even when the final old frame is unchanged or when
+  a rewritten frame exceeds the snapshot's original extent. **Performance:**
+  every refresh now costs a committed-prefix pass; tail metrics include that
+  pass. This supersedes the incremental-only refresh and last-trailer identity
+  claims in the original alpha notes below. Fingerprints are change detectors,
+  not cryptographic authentication.
 - Encoding failures during publication poison the writer, preserving previously
   committed blocks and refusing subsequent append, flush, sync, or finish work.
 - Frame-of-reference decoding requires the base to occur among the values,
   enforcing section 9.3's minimum-base requirement during full validation.
+- Fixed an `--all-features` Clippy lint in `clickbench_hits_benchmark`, enabled
+  `--all-features` Clippy in CI, and included the v0.2 benchmark example
+  sources in `Cargo.toml` so `cargo package` completes without warnings.
 
 ## Rust crate 0.1.0-alpha.1 — 2026-08-14
 
